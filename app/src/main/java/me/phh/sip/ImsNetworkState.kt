@@ -62,28 +62,23 @@ internal object ImsNetworkState {
         }
     }
 
-    fun cachePcscf(addresses: List<InetAddress>) {
-        val ips = addresses
-            .mapNotNull { it.hostAddress?.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-
-        if (ips.isEmpty()) return
-
-        val content = ips.joinToString(" ")
+    fun cachePcscf(tag: String, address: InetAddress) {
+        val ip = address.hostAddress ?: return
         try {
             val file = File(CACHE_FILE_PATH)
             val current = if (file.exists()) file.readText().trim() else ""
-            if (current != content) {
+            if (current != ip) {
+                Rlog.i(tag, "Caching discovered P-CSCF ($ip) to $CACHE_FILE_PATH")
                 file.parentFile?.mkdirs()
-                file.writeText(content)
+                file.writeText(ip)
             }
         } catch (t: Throwable) {
+            Rlog.w(tag, "Failed to cache P-CSCF to $CACHE_FILE_PATH", t)
         }
     }
 
-    private fun readFallbackPcscf(ipVersionPolicy: SipIpVersionPolicy): InetAddress? {
-        return SystemProperties.get(PROP_PCSCF_FALLBACK, "")
+    private fun readCachedOrFallbackPcscf(ipVersionPolicy: SipIpVersionPolicy): InetAddress? {
+        val manual = SystemProperties.get(PROP_PCSCF_FALLBACK, "")
             .trim()
             .takeIf { it.isNotEmpty() }
             ?.let { hostOrIp ->
@@ -93,6 +88,19 @@ internal object ImsNetworkState {
                     null
                 }
             }
+        if (manual != null) return manual
+
+        return try {
+            val file = File(CACHE_FILE_PATH)
+            if (file.exists()) {
+                val ip = file.readText().trim()
+                if (ip.isNotEmpty()) {
+                    InetAddress.getAllByName(ip).firstOrNull(ipVersionPolicy::accepts)
+                } else null
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun getPcscfServers(
@@ -106,13 +114,13 @@ internal object ImsNetworkState {
         val netPcscfs = matching.ifEmpty { addresses }
 
         if (netPcscfs.isNotEmpty()) {
-            cachePcscf(netPcscfs)
+            cachePcscf("ImsNetworkState", netPcscfs[0])
             return netPcscfs
         }
 
-        val manualFallback = readFallbackPcscf(ipVersionPolicy)
-        return if (manualFallback != null) {
-            listOf(manualFallback)
+        val cached = readCachedOrFallbackPcscf(ipVersionPolicy)
+        return if (cached != null) {
+            listOf(cached)
         } else {
             emptyList()
         }
@@ -163,10 +171,10 @@ internal object ImsNetworkState {
             }
 
             if (dnsFallback != null) {
-                Rlog.w(tag, "No P-CSCF from network, using 3GPP DNS: $dnsFallback")
+                Rlog.w(tag, "No P-CSCF from network or cache, using 3GPP DNS: $dnsFallback")
                 dnsFallback
             } else {
-                Rlog.w(tag, "No P-CSCF from network or DNS, waiting for onLinkPropertiesChanged")
+                Rlog.w(tag, "No P-CSCF from network, cache or DNS, waiting for onLinkPropertiesChanged")
                 return ImsNetworkEndpointResolution.WaitingForPcscf
             }
         }
