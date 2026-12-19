@@ -293,6 +293,11 @@ class SipHandler(
         return terminatedIncomingCallIds.contains(callId)
     }
 
+    private fun invalidateImsReconnects(reason: String) {
+        reconnectController.invalidatePendingReconnects(reason)
+        clearImsReconnectSingleFlight(reason)
+    }
+
     private val dispatcher = SipDispatcher(TAG)
     private val callSignalingKeepAlive = SipCallSignalingKeepAlive(
         tag = TAG,
@@ -528,7 +533,7 @@ class SipHandler(
                     activeOrPendingCallSummaryForReconnectDeferral()
 
                 override fun invalidatePendingReconnects(reason: String) {
-                    reconnectController.invalidatePendingReconnects(reason)
+                    invalidateImsReconnects(reason)
                 }
 
                 override fun dropImsConnection(reason: String) {
@@ -1253,12 +1258,7 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
         val wasReady = imsReady
         clearCallAndCallbackStateForReconnect()
         resetRegistrationStateForConnect()
-        if (wasReady && notifyFramework) {
-            Rlog.w(TAG, "Reporting IMS deregistered before reconnect cleanup: $reason")
-            imsFailureCallback?.invoke()
-        } else if (wasReady) {
-            Rlog.w(TAG, "Suppressing framework IMS deregistration during transient reconnect cleanup: $reason")
-        }
+        imsFailureCallback?.invoke()
         closeSipTransports(reason)
         closeIpsecResources(reason)
     }
@@ -1277,7 +1277,7 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
                 imsFailureCallback = null
             }
 
-            reconnectController.invalidatePendingReconnects("SipHandler shutdown: $reason")
+            invalidateImsReconnects("SipHandler shutdown: $reason")
             pendingImsReconnectAfterActiveCallReason = null
             imsNetworkRequestRestarter.invalidate("SipHandler shutdown: $reason")
             dropImsConnection("SipHandler shutdown: $reason")
@@ -1322,7 +1322,7 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
             }
 
             Rlog.w(TAG, "Restarting IMS network request after $restartReason")
-            reconnectController.invalidatePendingReconnects(restartReason)
+            invalidateImsReconnects(restartReason)
             unregisterImsNetworkCallback(restartReason)
             dropImsConnection(restartReason)
             abandonnedBecauseOfNoPcscf = true
@@ -1370,7 +1370,7 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
         }
 
         Rlog.w(TAG, "Restarting IMS network request after $restartReason")
-        reconnectController.invalidatePendingReconnects(restartReason)
+        invalidateImsReconnects(restartReason)
         unregisterImsNetworkCallback(restartReason)
         dropImsConnection(restartReason)
         abandonnedBecauseOfNoPcscf = true
@@ -1467,7 +1467,7 @@ fun onWfcDisabled(reason: String) {
             val dropReason = "WFC disabled while registered over IWLAN: $reason"
             Rlog.w(TAG, "Pre-dropping IWLAN IMS without immediate reconnect: $dropReason")
             pendingCellularReconnectAfterWfcDisable = true
-            reconnectController.invalidatePendingReconnects(dropReason)
+            invalidateImsReconnects(dropReason)
             dropImsConnection(dropReason)
             abandonnedBecauseOfNoPcscf = false
         }
@@ -1729,52 +1729,67 @@ fun onWfcDisabled(reason: String) {
             reconnectIms(reconnectReason)
         }
     }
+private val imsReconnectSingleFlightGen = AtomicLong(0L)
 
-    private fun reserveImsReconnectSingleFlight(reason: String, delayMs: Long): Boolean {
-        val now = android.os.SystemClock.uptimeMillis()
-        val currentUntil = imsReconnectSingleFlightUntilMs.get()
-        val currentReason = imsReconnectSingleFlightReason.get()
+private fun reserveImsReconnectSingleFlight(
+    reason: String,
+    delayMs: Long,
+    preempt: Boolean = false,
+): Long? {
+    val now = android.os.SystemClock.uptimeMillis()
+    val holdForMs = delayMs.coerceAtLeast(1_000L) + 45_000L
 
-        if (imsReconnectSingleFlight.get() && now < currentUntil) {
-            Rlog.w(
-                TAG,
-                "Suppressing duplicate IMS reconnect: new=$reason existing=$currentReason " +
-                    "remainingMs=${currentUntil - now}",
-            )
-            return false
-        }
-
-        if (!imsReconnectSingleFlight.compareAndSet(false, true)) {
-            val racedUntil = imsReconnectSingleFlightUntilMs.get()
-            val racedReason = imsReconnectSingleFlightReason.get()
-            if (now < racedUntil) {
-                Rlog.w(
-                    TAG,
-                    "Suppressing duplicate IMS reconnect after race: new=$reason " +
-                        "existing=$racedReason remainingMs=${racedUntil - now}",
-                )
-                return false
-            }
-
-            // A stale guard outlived its hold window. Reset it and try once.
-            imsReconnectSingleFlight.set(false)
-            if (!imsReconnectSingleFlight.compareAndSet(false, true)) {
-                Rlog.w(
-                    TAG,
-                    "Suppressing duplicate IMS reconnect because another requester won the gate: " +
-                        "new=$reason existing=${imsReconnectSingleFlightReason.get()}",
-                )
-                return false
-            }
-        }
-
-        val holdForMs = delayMs.coerceAtLeast(1_000L) + 45_000L
+    if (preempt) {
+        val token = imsReconnectSingleFlightGen.incrementAndGet()
         imsReconnectSingleFlightUntilMs.set(now + holdForMs)
         imsReconnectSingleFlightReason.set(reason)
-        Rlog.w(TAG, "Reserved IMS reconnect single-flight holdForMs=$holdForMs reason=$reason")
-        return true
+        imsReconnectSingleFlight.set(true)
+        Rlog.w(TAG, "Preempted IMS reconnect single-flight token=$token holdForMs=$holdForMs reason=$reason")
+        return token
     }
 
+    val currentUntil = imsReconnectSingleFlightUntilMs.get()
+    val currentReason = imsReconnectSingleFlightReason.get()
+    if (imsReconnectSingleFlight.get() && now < currentUntil) {
+        Rlog.w(
+            TAG,
+            "Suppressing duplicate IMS reconnect: new=$reason existing=$currentReason " +
+                "remainingMs=${currentUntil - now}",
+        )
+        return null
+    }
+
+    if (!imsReconnectSingleFlight.compareAndSet(false, true)) {
+        val racedUntil = imsReconnectSingleFlightUntilMs.get()
+        val racedReason = imsReconnectSingleFlightReason.get()
+        if (now < racedUntil) {
+            Rlog.w(
+                TAG,
+                "Suppressing duplicate IMS reconnect after race: new=$reason " +
+                    "existing=$racedReason remainingMs=${racedUntil - now}",
+            )
+            return null
+        }
+        imsReconnectSingleFlight.set(false)
+        if (!imsReconnectSingleFlight.compareAndSet(false, true)) {
+            return null
+        }
+    }
+
+    val token = imsReconnectSingleFlightGen.incrementAndGet()
+    imsReconnectSingleFlightUntilMs.set(now + holdForMs)
+    imsReconnectSingleFlightReason.set(reason)
+    Rlog.w(TAG, "Reserved IMS reconnect single-flight token=$token holdForMs=$holdForMs reason=$reason")
+    return token
+}
+
+private fun releaseImsReconnectSingleFlight(token: Long?) {
+    if (token == null || imsReconnectSingleFlightGen.get() == token) {
+        imsReconnectSingleFlight.set(false)
+        imsReconnectSingleFlightUntilMs.set(0L)
+        imsReconnectSingleFlightReason.set(null)
+    }
+}
     private fun clearImsReconnectSingleFlight(reason: String) {
         if (imsReconnectSingleFlight.getAndSet(false)) {
             Rlog.d(
@@ -1820,9 +1835,15 @@ fun onWfcDisabled(reason: String) {
     }
 
     private fun reconnectIms(reason: String, newNetwork: Network? = null, delayMs: Long = 1000L) {
-        if (!reserveImsReconnectSingleFlight(reason, delayMs)) {
-            return
-        }
+        val isNetworkOrPcscfOrRatEvent =
+            (newNetwork != null && (!this::network.isInitialized || newNetwork != network || abandonnedBecauseOfNoPcscf)) ||
+            reason.contains("P-CSCF appeared", ignoreCase = true) ||
+            reason.contains("IMS network available", ignoreCase = true) ||
+            reason.contains("RAT recovered", ignoreCase = true) ||
+            reason.contains("cellular IMS link after WFC disabled", ignoreCase = true)
+
+        reserveImsReconnectSingleFlight(reason, delayMs, preempt = isNetworkOrPcscfOrRatEvent) ?: return
+
         reconnectController.reconnectIms(reason, newNetwork, delayMs)
     }
 
@@ -2673,6 +2694,7 @@ fun onWfcDisabled(reason: String) {
     }
 
     fun connect() {
+        val connectGateToken = imsReconnectSingleFlightGen.get()
         try {
             connectInnerAfterX1sImsLossHardening()
         } catch (t: Throwable) {
@@ -2689,6 +2711,8 @@ fun onWfcDisabled(reason: String) {
             abandonnedBecauseOfNoPcscf = true
             imsFailureCallback?.invoke()
             scheduleImsNetworkRequestRestart(retryReason, 1_000L)
+        } finally {
+            releaseImsReconnectSingleFlight(connectGateToken)
         }
     }
 
@@ -2859,7 +2883,7 @@ fun onWfcDisabled(reason: String) {
             Rlog.w(TAG, "Current IMS network was lost; dropping SIP state")
             val outgoingSetupFailure = outgoingCallSetupFailureForImsNetworkLoss()
             Rlog.w(TAG, "Invalidating IMS reconnect generation: current IMS network lost")
-            reconnectController.invalidatePendingReconnects("IMS network state changed")
+            invalidateImsReconnects("IMS network state changed")
             dropImsConnection("IMS network lost")
             outgoingSetupFailure?.let { extras ->
                 Rlog.w(
