@@ -898,7 +898,70 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
         return carrierSettings.isFallbackEmergencyDialString(normalizedNumber)
     }
 
+    private val ussd: SipUssdController by lazy {
+        SipUssdController(
+            tag = TAG,
+            handler = myHandler,
+            send = { bytes, label ->
+                try {
+                    writeSipBytesWithFlush(mainSipWriterForOutbound(label), label, bytes)
+                } catch (t: Exception) {
+                    Rlog.w(TAG, "$label write failed", t)
+                    false
+                }
+            },
+            setResponseCallback = { callId, cb -> setResponseCallback(callId, cb) },
+        )
+    }
+
+    private fun ussdContext(): SipUssdContext? {
+        if (!isReadyForOutgoingCall() || !ensureMainSipFlowForOutbound("USSD")) return null
+        val address = socket.gLocalAddr()
+        return SipUssdContext(
+            commonHeaders = commonHeaders,
+            contact = contact,
+            mySip = mySip,
+            realm = realm,
+            localAddress = address.hostAddress.orEmpty().substringBefore('%'),
+            ipv6 = address is Inet6Address,
+            accessNetworkHeaders = SipAccessNetworkHeaders.forOutgoingInvite(
+                logTag = TAG,
+                telephonyManager = subTelephonyManager,
+                registrationTech = imsRegistrationTech,
+                policy = carrierSettings.policy.outgoingPaniPolicy,
+                visitedNetworkPolicy = carrierSettings.policy.outgoingVisitedNetworkPolicy,
+                visitedNetworkId = realm,
+            ),
+            securityAgreement = carrierSettings.ipsecSupported,
+        )
+    }
+
+    fun startUssd(dialString: String, listener: SipUssdListener) {
+        // Socket recovery inside ussdContext() must not run on the binder thread.
+        thread { ussd.start(dialString, ussdContext(), listener) }
+    }
+
+    var onIncomingUssd: ((SipUssdDeferredListener) -> Boolean)? = null
+
+    private fun handleUssdInvite(request: SipRequest): Int {
+        val callId = request.headers["call-id"]!![0]
+        val writer = dispatcher.writerForCallId(callId) ?: socket.gWriter()
+        return ussd.handleInvite(
+            request = request,
+            context = ussdContext(),
+            respond = { writeSipBytesWithFlush(writer, "USSD INVITE 200", it) },
+            notifyIncoming = { onIncomingUssd?.invoke(it) ?: false },
+        )
+    }
+
+    fun replyUssd(text: String) = ussd.reply(text)
+
+    fun terminateUssd() = ussd.terminate()
+
     fun shouldForceCsfbForOutgoingDialString(number: String): Boolean {
+        // USSD reaches the IMS stack; carrier_ussd_method_int decides CS or IMS.
+        if (SipUssdProtocol.isUssdDialString(number)) return false
+
         val normalizedNumber = normalizeOutgoingDialTargetForTelUri(number)
         val hasMmiControlChars =
             number.any { it == '*' || it == '#' } ||
@@ -1119,6 +1182,7 @@ fun setRequestCallback(method: SipMethod, cb: (SipRequest) -> Int) {
         callGeneration.incrementAndGet()
         prAckWaitTracker.clearAndNotifyAll()
         sessionRefresher.cancelAll("IMS reconnect")
+        ussd.abort("IMS reconnect")
         dispatcher.clearCallbacks()
         dispatcher.clearWriters()
         smsHandler.clearState("IMS reconnect")
@@ -2854,11 +2918,19 @@ private fun releaseImsReconnectSingleFlight(token: Long?) {
     private fun installSipCallbacks() {
         setResponseCallback(registerHeaders["call-id"]!![0], ::registerCallback)
         setRequestCallback(SipMethod.MESSAGE, ::handleSms)
-        setRequestCallback(SipMethod.INVITE, ::handleCall)
+        setRequestCallback(SipMethod.INVITE) { request ->
+            // Network-initiated USSD must not ring as a voice call.
+            if (request.headers["recv-info"]?.any { it.contains(SipUssdProtocol.INFO_PACKAGE) } == true) {
+                handleUssdInvite(request)
+            } else {
+                handleCall(request)
+            }
+        }
         setRequestCallback(SipMethod.PRACK, ::handlePrack)
-        setRequestCallback(SipMethod.ACK, ::handleAck)
-        setRequestCallback(SipMethod.CANCEL, ::handleCancel)
-        setRequestCallback(SipMethod.BYE, ::handleCancel)
+        setRequestCallback(SipMethod.ACK) { if (ussd.handleAck(it)) 0 else handleAck(it) }
+        setRequestCallback(SipMethod.CANCEL) { ussd.handleCancel(it) ?: handleCancel(it) }
+        setRequestCallback(SipMethod.BYE) { ussd.handleBye(it) ?: handleCancel(it) }
+        setRequestCallback(SipMethod.INFO) { ussd.handleInfo(it) ?: 481 }
         setRequestCallback(SipMethod.UPDATE, ::handleUpdate)
     }
 

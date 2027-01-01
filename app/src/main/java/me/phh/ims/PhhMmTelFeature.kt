@@ -22,6 +22,9 @@ import android.telephony.ims.stub.ImsMultiEndpointImplBase
 import android.telephony.ims.stub.ImsRegistrationImplBase.REGISTRATION_TECH_LTE
 import android.telephony.ims.stub.ImsSmsImplBase
 import android.telephony.ims.stub.ImsUtImplBase
+import android.telephony.ims.feature.MmTelFeature
+import me.phh.sip.SipUssdDeferredListener
+import me.phh.sip.SipUssdListener
 import java.util.concurrent.Executors
 import java.lang.Object
 import me.phh.sip.SipHandler
@@ -606,8 +609,91 @@ class PhhMmTelFeature(
         // if we leave ims to the radio...
         return ImsCallProfile(callSessionType, callType)
     }
+    private fun notifyIncomingUssd(incoming: SipUssdDeferredListener): Boolean {
+        val profile = ImsCallProfile(ImsCallProfile.SERVICE_TYPE_NORMAL, ImsCallProfile.CALL_TYPE_VOICE)
+        val session = createUssdSession(profile, incoming)
+        val extras = Bundle().apply { putBoolean(MmTelFeature.EXTRA_IS_USSD, true) }
+        val listener = notifyIncomingCall(session, session.getCallId(), extras) ?: return false
+        session.setListener(listener)
+        return true
+    }
+
+    private fun createUssdSession(
+        profile: ImsCallProfile,
+        incoming: SipUssdDeferredListener? = null,
+    ): ImsCallSessionImplBase =
+        object : ImsCallSessionImplBase() {
+            private val mCallId = "ussd-" + randomBytes(8).toHex()
+            private var mListener: ImsCallSessionListener? = null
+            private var mState = State.INITIATED
+
+            private val events = object : SipUssdListener {
+                override fun onUssdStarted() {
+                    mState = State.ESTABLISHED
+                    mListener?.callSessionInitiated(profile)
+                }
+
+                override fun onUssdMessage(mode: Int, text: String) {
+                    mListener?.callSessionUssdMessageReceived(mode, text)
+                }
+
+                override fun onUssdTerminated() {
+                    mState = State.TERMINATED
+                    mListener?.callSessionTerminated(
+                        ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE, 0, "USSD finished"),
+                    )
+                }
+
+                override fun onUssdFailed(reason: String) {
+                    val established = mState == State.ESTABLISHED
+                    mState = State.TERMINATED
+                    val info = ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED, 0, reason)
+                    if (established) {
+                        mListener?.callSessionTerminated(info)
+                    } else {
+                        mListener?.callSessionInitiatingFailed(info)
+                    }
+                }
+            }
+
+            override fun getCallId(): String = mCallId
+            override fun getCallProfile(): ImsCallProfile = profile
+            override fun getLocalCallProfile(): ImsCallProfile = profile
+            override fun getRemoteCallProfile(): ImsCallProfile = profile
+            override fun getState(): Int = mState
+            override fun isInCall(): Boolean = mState == State.ESTABLISHED
+
+            override fun setListener(listener: ImsCallSessionListener) {
+                mListener = listener
+            }
+
+            override fun start(callee: String, profile: ImsCallProfile) {
+                sipHandler.startUssd(callee, events)
+            }
+
+            /** The framework accepts network-initiated USSD right away. */
+            override fun accept(callType: Int, streamProfile: ImsStreamMediaProfile) {
+                val pending = incoming ?: return
+                mState = State.ESTABLISHED
+                pending.attach(events)
+            }
+
+            override fun sendUssd(ussdMessage: String) {
+                sipHandler.replyUssd(ussdMessage)
+            }
+
+            override fun terminate(reason: Int) {
+                sipHandler.terminateUssd()
+            }
+
+            override fun close() {}
+        }
+
     override fun createCallSession(profile: ImsCallProfile): ImsCallSessionImplBase {
         Rlog.d(TAG, "$slotId createCallSession")
+        if (profile.getCallExtraInt(ImsCallProfile.EXTRA_DIALSTRING) == ImsCallProfile.DIALSTRING_USSD) {
+            return createUssdSession(profile)
+        }
         return object: ImsCallSessionImplBase() {
             private val mCallId = randomBytes(12).toHex()
             lateinit var mListener: ImsCallSessionListener
@@ -1082,6 +1168,7 @@ sipHandler.imsFailureCallback = {
         sipHandler.onSmsReceived = imsSms::onSmsReceived
         sipHandler.onSmsStatusReportReceived = imsSms::onSmsStatusReportReceived
 
+        sipHandler.onIncomingUssd = ::notifyIncomingUssd
         sipHandler.onIncomingCall = { handle: Object, from: String, extras: Map<String, String> -> 
             val callerNumber = from.trim()
             val callProfile = makeVoiceCallProfile(
